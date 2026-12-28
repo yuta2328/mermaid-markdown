@@ -29,7 +29,7 @@ The first time the mode is turned on, if mmdr is not found, Emacs asks how to in
 
 ## Usage
 
-Open a Markdown file. Every Mermaid block is shown as a diagram, and it is updated as you edit.
+Open a Markdown file.
 
 To check that it works, open the files in [examples](examples).
 

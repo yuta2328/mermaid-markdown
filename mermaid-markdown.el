@@ -156,26 +156,41 @@ On success, enable the mode in the buffers that were waiting for mmdr."
     (require 'url)
     (setq mermaid-markdown--install-running t)
     (message "mermaid-markdown: downloading %s..." url)
-    (url-retrieve
-     url
-     (lambda (status)
-       (let ((response (current-buffer)))
-         (unwind-protect
-             (condition-case err
-                 (progn
-                   (when-let* ((error (plist-get status :error)))
-                     (signal (car error) (cdr error)))
-                   (mermaid-markdown--install-archive response asset sha256)
-                   (mermaid-markdown--install-done
-                    t (format "installed mmdr %s in %s"
-                              mermaid-markdown--mmdr-version
-                              (mermaid-markdown--bin-dir))))
-               (error
-                (mermaid-markdown--install-done
-                 nil (format "failed to install mmdr: %s"
-                             (error-message-string err)))))
-           (kill-buffer response))))
-     nil t)))
+    (url-retrieve url #'mermaid-markdown--download-complete
+                  (list asset sha256) t)))
+
+(defun mermaid-markdown--download-complete (status asset sha256)
+  "Install ASSET after checking download STATUS and SHA256."
+  (let ((response (current-buffer)))
+    (unwind-protect
+        (condition-case err
+            (progn
+              (when-let* ((error (plist-get status :error)))
+                (signal (car error) (cdr error)))
+              (mermaid-markdown--install-archive response asset sha256)
+              (mermaid-markdown--install-done
+               t (format "installed mmdr %s in %s"
+                         mermaid-markdown--mmdr-version
+                         (mermaid-markdown--bin-dir))))
+          (error
+           (mermaid-markdown--install-done
+            nil (format "failed to install mmdr: %s"
+                        (error-message-string err)))))
+      (kill-buffer response))))
+
+(defun mermaid-markdown--write-archive (response archive asset sha256)
+  "Write ASSET from RESPONSE to ARCHIVE after verifying SHA256."
+  (with-current-buffer response
+    (set-buffer-multibyte nil)
+    (goto-char (point-min))
+    (unless (re-search-forward "\r?\n\r?\n" nil t)
+      (error "Malformed HTTP response"))
+    (let ((actual (secure-hash 'sha256 (current-buffer)
+                               (point) (point-max))))
+      (unless (equal actual sha256)
+        (error "SHA-256 mismatch for %s (got %s)" asset actual)))
+    (let ((coding-system-for-write 'no-conversion))
+      (write-region (point) (point-max) archive nil 'silent))))
 
 (defun mermaid-markdown--install-archive (response asset sha256)
   "Check and unpack the archive in RESPONSE (an HTTP reply buffer).
@@ -185,17 +200,7 @@ ASSET is the archive name and SHA256 its expected hash."
     (unwind-protect
         (let ((archive (expand-file-name asset tmp-dir))
               (unpacked (expand-file-name "unpacked/" tmp-dir)))
-          (with-current-buffer response
-            (set-buffer-multibyte nil)
-            (goto-char (point-min))
-            (unless (re-search-forward "\r?\n\r?\n" nil t)
-              (error "Malformed HTTP response"))
-            (let ((actual (secure-hash 'sha256 (current-buffer)
-                                       (point) (point-max))))
-              (unless (equal actual sha256)
-                (error "SHA-256 mismatch for %s (got %s)" asset actual)))
-            (let ((coding-system-for-write 'no-conversion))
-              (write-region (point) (point-max) archive nil 'silent)))
+          (mermaid-markdown--write-archive response archive asset sha256)
           (make-directory unpacked)
           (unless (eq 0 (call-process "tar" nil nil nil
                                       "-xf" archive "-C" unpacked))
@@ -301,6 +306,27 @@ Group 1 is the indentation, 2 the fence, 3 the info string.")
       text
     (replace-regexp-in-string (format "^ \\{0,%d\\}" indent) "" text)))
 
+(defun mermaid-markdown--read-block ()
+  "Consume the matched fence and return a block only for Mermaid."
+  (let* ((beg (match-beginning 0))
+         (indent (length (match-string 1)))
+         (fence (match-string 2))
+         (info (match-string 3))
+         (backtick (eq (aref fence 0) ?`))
+         (close (format "^ \\{0,3\\}%s\\{%d,\\}[ \t]*$"
+                        (if backtick "`" "~") (length fence))))
+    ;; Skip non-Mermaid fences too, so their contents are never parsed.
+    (unless (and backtick (string-search "`" info))
+      (forward-line 1)
+      (let ((start (point)))
+        (when (and (re-search-forward close nil t)
+                   (string-match-p mermaid-markdown--mermaid-info-regexp info))
+          (mermaid-markdown--make-block
+           :beg beg :end (point)
+           :source (mermaid-markdown--strip-indent
+                    (buffer-substring-no-properties start (line-beginning-position))
+                    indent)))))))
+
 (defun mermaid-markdown--find-blocks ()
   "Return the closed Mermaid blocks of the buffer, in order.
 Other fenced blocks are skipped as a whole, so a ```mermaid line
@@ -311,28 +337,8 @@ inside them is not taken as a block."
         (widen)
         (goto-char (point-min))
         (while (re-search-forward mermaid-markdown--fence-regexp nil t)
-          (let* ((beg (match-beginning 0))
-                 (indent (length (match-string 1)))
-                 (fence (match-string 2))
-                 (info (match-string 3))
-                 (backtick (eq (aref fence 0) ?`))
-                 (close (format "^ \\{0,3\\}%s\\{%d,\\}[ \t]*$"
-                                (if backtick "`" "~") (length fence))))
-            ;; A backtick fence cannot have backticks in its info string.
-            (unless (and backtick (string-search "`" info))
-              (let ((src-beg (min (1+ (line-end-position)) (point-max))))
-                (goto-char src-beg)
-                (when (re-search-forward close nil t)
-                  (when (string-match-p mermaid-markdown--mermaid-info-regexp
-                                        info)
-                    (push (mermaid-markdown--make-block
-                           :beg beg
-                           :end (point)
-                           :source (mermaid-markdown--strip-indent
-                                    (buffer-substring-no-properties
-                                     src-beg (line-beginning-position))
-                                    indent))
-                          blocks)))))))))
+          (when-let* ((block (mermaid-markdown--read-block)))
+            (push block blocks)))))
     (nreverse blocks)))
 
 ;;;; Overlays
@@ -360,13 +366,12 @@ Point next to an image sits at its start or its end; both count."
     (overlay-put ov 'mermaid-markdown t)
     (overlay-put ov 'evaporate t)
     (overlay-put ov 'mermaid-markdown-state 'text)
-    (overlay-put ov 'mermaid-markdown-source
-                 (mermaid-markdown--block-source block))
     ov))
 
 (defun mermaid-markdown--delete-overlay (ov)
   "Stop rendering for OV and delete it."
   (mermaid-markdown--cancel ov)
+  (mermaid-markdown--clear-image ov)
   (delete-overlay ov))
 
 ;;;; Display
@@ -377,19 +382,58 @@ Point next to an image sits at its start or its end; both count."
          (frame (if window (window-frame window) (selected-frame))))
     (if (eq (frame-parameter frame 'background-mode) 'dark) "dark" "default")))
 
-(defun mermaid-markdown--show-image (ov file source)
-  "Show the image FILE, rendered from SOURCE, in place of OV."
-  (overlay-put ov 'mermaid-markdown-state 'image)
-  (overlay-put ov 'mermaid-markdown-source source)
+(defun mermaid-markdown--clear-image (ov)
+  "Remove the display rows belonging to OV."
+  (mapc #'delete-overlay (overlay-get ov 'mermaid-markdown-rows))
+  (overlay-put ov 'mermaid-markdown-rows nil)
+  (overlay-put ov 'mermaid-markdown-file nil))
+
+(defun mermaid-markdown--display-overlay (beg end display)
+  "Replace BEG through END with DISPLAY until the text is deleted."
+  (let ((ov (make-overlay beg end nil t)))
+    (overlay-put ov 'evaporate t)
+    (overlay-put ov 'display display)
+    ov))
+
+(defun mermaid-markdown--image-rows (ov image)
+  "Give each slice of IMAGE a separate window start position in OV."
+  (let* ((beg (overlay-start ov))
+         (end (overlay-end ov))
+         (height (cdr (image-size image t)))
+         ;; A slice and its newline need distinct buffer positions.
+         (count (min (ceiling (- end beg) 2)
+                     (max 1 (floor height (* 2 (frame-char-height))))))
+         ;; Keep the final slice flush with the preceding row.
+         (image (if (= count 1) image (append image '(:ascent center))))
+         (newline (propertize "\n" 'line-height t))
+         rows)
+    (dotimes (i count)
+      (let* ((last (= (1+ i) count))
+             (top (/ (* i height) count))
+             (bottom (/ (* (1+ i) height) count))
+             (pos (+ beg (* 2 i)))
+             (slice `((slice 0 ,top 1.0 ,(- bottom top)) ,image)))
+        (push (mermaid-markdown--display-overlay
+               pos (if last end (1+ pos)) slice)
+              rows)
+        (unless last
+          (push (mermaid-markdown--display-overlay (1+ pos) (+ pos 2) newline)
+                rows))))
+    (nreverse rows)))
+
+(defun mermaid-markdown--show-image (ov file)
+  "Show the image FILE in place of OV."
+  (mermaid-markdown--clear-image ov)
+  (overlay-put ov 'mermaid-markdown-rows
+               (mermaid-markdown--image-rows ov (create-image file 'svg)))
   (overlay-put ov 'mermaid-markdown-file file)
-  (overlay-put ov 'display
-               (create-image file 'svg))
+  (overlay-put ov 'mermaid-markdown-state 'image)
   (force-mode-line-update))
 
 (defun mermaid-markdown--show-text (ov)
   "Show the source text of OV."
   (overlay-put ov 'mermaid-markdown-state 'text)
-  (overlay-put ov 'display nil)
+  (mermaid-markdown--clear-image ov)
   (force-mode-line-update))
 
 ;;;; Rendering
@@ -454,7 +498,7 @@ With FORCE, render even if a cached image exists."
       (message "mermaid-markdown: mmdr not found; M-x mermaid-markdown-install-mmdr"))
      ((and (not force) (mermaid-markdown--usable-file-p file))
       (mermaid-markdown--cancel ov)
-      (mermaid-markdown--show-image ov file source))
+      (mermaid-markdown--show-image ov file))
      (t
       (mermaid-markdown--cancel ov)
       (overlay-put ov 'mermaid-markdown-state 'rendering)
@@ -470,15 +514,18 @@ With FORCE, render even if a cached image exists."
     (process-put mermaid-markdown--process 'cancelled t)
     (delete-process mermaid-markdown--process)))
 
+(defun mermaid-markdown--rendering-p (ov)
+  "Return non-nil if OV still expects a render result."
+  (and (overlay-buffer ov)
+       (eq (overlay-get ov 'mermaid-markdown-state) 'rendering)))
+
 (defun mermaid-markdown--run-queue ()
   "Start mmdr for the next queued overlay, unless one is running."
   (unless (process-live-p mermaid-markdown--process)
     (setq mermaid-markdown--process nil)
-    (let (ov)
-      (while (and (setq ov (pop mermaid-markdown--queue))
-                  (not (and (overlay-buffer ov)
-                            (eq (overlay-get ov 'mermaid-markdown-state)
-                                'rendering)))))
+    (let ((ov (cl-loop while mermaid-markdown--queue
+                       for next = (pop mermaid-markdown--queue)
+                       when (mermaid-markdown--rendering-p next) return next)))
       (if ov
           (with-current-buffer (overlay-buffer ov)
             (mermaid-markdown--start-process ov))
@@ -512,37 +559,45 @@ With FORCE, render even if a cached image exists."
     (process-send-string process source)
     (process-send-eof process)))
 
+(defun mermaid-markdown--cache-result (process)
+  "Cache a successful render from PROCESS and return its file name."
+  (let ((tmp (process-get process 'tmp))
+        (file (process-get process 'file)))
+    (if (and (eq (process-status process) 'exit)
+             (zerop (process-exit-status process))
+             (mermaid-markdown--usable-file-p tmp))
+        (progn
+          (rename-file tmp file t)
+          (clear-image-cache file)
+          file)
+      (when (file-exists-p tmp) (delete-file tmp))
+      nil)))
+
+(defun mermaid-markdown--finish-render (process ov output)
+  "Apply PROCESS result or error OUTPUT only if OV still wants it."
+  (let ((file (mermaid-markdown--cache-result process)))
+    (when (and (not (process-get process 'cancelled))
+               (mermaid-markdown--rendering-p ov)
+               (equal (overlay-get ov 'mermaid-markdown-source)
+                      (process-get process 'source)))
+      (with-current-buffer (overlay-buffer ov)
+        (if file
+            (mermaid-markdown--show-image ov file)
+          (mermaid-markdown--show-text ov)
+          (mermaid-markdown--record-failure ov output))))))
+
 (defun mermaid-markdown--sentinel (process _event)
   "Handle the end of the mmdr PROCESS."
   (unless (process-live-p process)
     (let* ((ov (process-get process 'overlay))
-           (source (process-get process 'source))
-           (file (process-get process 'file))
-           (tmp (process-get process 'tmp))
            (output (with-current-buffer (process-buffer process)
-                     (string-trim (buffer-string))))
-           (ok (and (eq (process-status process) 'exit)
-                    (eq 0 (process-exit-status process))
-                    (mermaid-markdown--usable-file-p tmp))))
+                     (string-trim (buffer-string)))))
       (kill-buffer (process-buffer process))
       (when (eq process mermaid-markdown--process)
         (setq mermaid-markdown--process nil))
-      (if ok
-          (progn
-            (rename-file tmp file t)
-            (clear-image-cache file))
-        (when (file-exists-p tmp)
-          (delete-file tmp)))
-      (when (and (not (process-get process 'cancelled))
-                 (overlay-buffer ov)
-                 (eq (overlay-get ov 'mermaid-markdown-state) 'rendering)
-                 (equal (overlay-get ov 'mermaid-markdown-source) source))
-        (with-current-buffer (overlay-buffer ov)
-          (if ok
-              (mermaid-markdown--show-image ov file source)
-            (mermaid-markdown--show-text ov)
-            (mermaid-markdown--record-failure ov output))))
-      (mermaid-markdown--run-queue))))
+      (unwind-protect
+          (mermaid-markdown--finish-render process ov output)
+        (mermaid-markdown--run-queue)))))
 
 (defun mermaid-markdown--record-failure (ov output)
   "Remember that OV failed to render with error OUTPUT."
@@ -576,35 +631,55 @@ With FORCE, render even if a cached image exists."
 (defvar-local mermaid-markdown--sync-timer nil
   "Idle timer that re-syncs the overlays after an edit.")
 
-(defun mermaid-markdown--sync (&optional initial)
-  "Match the overlays to the Mermaid blocks of the current buffer.
-With INITIAL, every new block is shown as an image; otherwise a new
-block starts as text unless its image is cached."
-  (let ((overlays (mermaid-markdown--overlays))
-        (mmdr (mermaid-markdown--find-mmdr)))
+(defvar-local mermaid-markdown--editing nil
+  "Changed block waiting for point to leave before rendering.")
+
+(defun mermaid-markdown--inside-p (ov)
+  "Return non-nil when point is inside OV."
+  (and (overlay-buffer ov)
+       (<= (overlay-start ov) (point))
+       (< (point) (overlay-end ov))))
+
+(defun mermaid-markdown--finish-edit ()
+  "Render the pending block once point leaves it."
+  (when (and mermaid-markdown--editing
+             (not mermaid-markdown--sync-timer)
+             (not (mermaid-markdown--inside-p mermaid-markdown--editing)))
+    (mermaid-markdown--sync)))
+
+(defun mermaid-markdown--update-block (ov block action editing)
+  "Update OV for BLOCK according to ACTION and previous EDITING overlay."
+  (let ((source (mermaid-markdown--block-source block)))
+    (when (or (eq ov editing)
+              (not (equal source (overlay-get ov 'mermaid-markdown-source))))
+      (mermaid-markdown--cancel ov)
+      (mermaid-markdown--show-text ov)
+      (overlay-put ov 'mermaid-markdown-source source)
+      (cond
+       ((eq action 'manual))
+       ((and (not action) (mermaid-markdown--inside-p ov))
+        (setq mermaid-markdown--editing ov))
+       (t (mermaid-markdown--render ov))))))
+
+(defun mermaid-markdown--sync (&optional action)
+  "Reconcile overlays with blocks, deferring edits at point.
+ACTION may be `save' to include point or `manual' to skip rendering."
+  (let ((old (make-hash-table :test #'equal))
+        (editing mermaid-markdown--editing))
+    (setq mermaid-markdown--editing nil)
+    (dolist (ov (mermaid-markdown--overlays))
+      (puthash (cons (overlay-start ov) (overlay-end ov)) ov old))
     (dolist (block (mermaid-markdown--find-blocks))
-      (let* ((beg (mermaid-markdown--block-beg block))
-             (end (mermaid-markdown--block-end block))
-             (source (mermaid-markdown--block-source block))
-             (ov (cl-find-if (lambda (o) (and (= (overlay-start o) beg)
-                                              (= (overlay-end o) end)))
-                             overlays)))
-        (if ov
-            (progn
-              (setq overlays (delq ov overlays))
-              (unless (equal source (overlay-get ov 'mermaid-markdown-source))
-                (overlay-put ov 'mermaid-markdown-source source)
-                (unless (eq (overlay-get ov 'mermaid-markdown-state) 'text)
-                  (mermaid-markdown--render ov))))
-          (setq ov (mermaid-markdown--make-overlay block))
-          (when (or initial
-                    (and mmdr (mermaid-markdown--usable-file-p
-                               (mermaid-markdown--cache-file
-                                source mmdr (mermaid-markdown--theme)))))
-            (mermaid-markdown--render ov)))))
-    ;; Overlays left over no longer match a block.
-    (mapc #'mermaid-markdown--delete-overlay overlays)
-    (force-mode-line-update)))
+      (let* ((key (cons (mermaid-markdown--block-beg block)
+                        (mermaid-markdown--block-end block)))
+             (ov (or (gethash key old) (mermaid-markdown--make-overlay block))))
+        (remhash key old)
+        (mermaid-markdown--update-block ov block action editing)))
+    (maphash (lambda (_ ov) (mermaid-markdown--delete-overlay ov)) old)))
+
+(defun mermaid-markdown--after-save ()
+  "Flush pending edits on save."
+  (mermaid-markdown--sync 'save))
 
 (defun mermaid-markdown--after-change (_beg _end _len)
   "Schedule a re-sync of the current buffer after an edit."
@@ -644,6 +719,7 @@ block starts as text unless its image is cached."
   ;; Pick up edits made since the last sync first.
   (mermaid-markdown--sync)
   (let ((ov (mermaid-markdown--overlay-at-point-or-error)))
+    (setq mermaid-markdown--editing nil)
     (if (eq (overlay-get ov 'mermaid-markdown-state) 'text)
         (mermaid-markdown--render ov)
       (mermaid-markdown--cancel ov)
@@ -653,7 +729,7 @@ block starts as text unless its image is cached."
   "Switch all Mermaid blocks of the buffer between text and image.
 If any block shows an image, show all as text; otherwise render all."
   (interactive)
-  (mermaid-markdown--sync)
+  (mermaid-markdown--sync 'manual)
   (let ((overlays (mermaid-markdown--overlays)))
     (if (cl-some (lambda (ov) (not (eq (overlay-get ov 'mermaid-markdown-state)
                                        'text)))
@@ -677,7 +753,7 @@ The image is shown in `image-mode', where it can be zoomed and scrolled."
   "Render all Mermaid blocks of the buffer again.
 With prefix argument FORCE, do not use cached images."
   (interactive "P")
-  (mermaid-markdown--sync)
+  (mermaid-markdown--sync 'manual)
   (dolist (ov (mermaid-markdown--overlays))
     (mermaid-markdown--render ov force)))
 
@@ -714,7 +790,16 @@ With prefix argument FORCE, do not use cached images."
   (when (timerp mermaid-markdown--sync-timer)
     (cancel-timer mermaid-markdown--sync-timer))
   (setq mermaid-markdown--sync-timer nil)
+  (setq mermaid-markdown--editing nil)
   (mapc #'mermaid-markdown--delete-overlay (mermaid-markdown--overlays)))
+
+(defconst mermaid-markdown--local-hooks
+  '((after-save-hook . mermaid-markdown--after-save)
+    (post-command-hook . mermaid-markdown--finish-edit)
+    (after-change-functions . mermaid-markdown--after-change)
+    (kill-buffer-hook . mermaid-markdown--cleanup)
+    (change-major-mode-hook . mermaid-markdown--cleanup))
+  "Buffer-local hooks active while Mermaid diagrams are enabled.")
 
 (defun mermaid-markdown--enable ()
   "Set up `mermaid-markdown-mode' in the current buffer.
@@ -731,20 +816,18 @@ Return nil if the mode cannot be used here."
    (t
     ;; `revert-buffer' keeps overlays of unchanged text: start afresh.
     (mermaid-markdown--cleanup)
-    (add-hook 'after-change-functions #'mermaid-markdown--after-change nil t)
-    (add-hook 'kill-buffer-hook #'mermaid-markdown--cleanup nil t)
-    (add-hook 'change-major-mode-hook #'mermaid-markdown--cleanup nil t)
+    (dolist (hook mermaid-markdown--local-hooks)
+      (add-hook (car hook) (cdr hook) nil t))
     (add-hook 'enable-theme-functions #'mermaid-markdown--theme-changed)
     (add-hook 'disable-theme-functions #'mermaid-markdown--theme-changed)
-    (mermaid-markdown--sync t)
+    (mermaid-markdown--sync 'save)
     t)))
 
 (defun mermaid-markdown--disable ()
   "Tear down `mermaid-markdown-mode' in the current buffer."
   (mermaid-markdown--cleanup)
-  (remove-hook 'after-change-functions #'mermaid-markdown--after-change t)
-  (remove-hook 'kill-buffer-hook #'mermaid-markdown--cleanup t)
-  (remove-hook 'change-major-mode-hook #'mermaid-markdown--cleanup t))
+  (dolist (hook mermaid-markdown--local-hooks)
+    (remove-hook (car hook) (cdr hook) t)))
 
 ;;;###autoload
 (define-minor-mode mermaid-markdown-mode
